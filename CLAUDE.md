@@ -26,13 +26,14 @@ should also work as an endpoint.
 Read the relevant doc before writing code. Do not guess event names, field names, or protocol details.
 
 The guide is in the app's repo, https://github.com/TrunkRecorder/trunk-recorder-pro (read it at the release
-you build for, e.g. `v0.5.1`, rather than `main`). The template's own docs/ are older copies: don't use them.
+you build for, e.g. `v0.7.0`, rather than `main`). The template's own docs/ are older copies: don't use them.
 
 - docs/plugins/writing-plugins.md: how a plugin runs (manifest, threads, failures), settings, audio (formats),
   testing, releasing, publishing to the registry
 - docs/developer/plugins/events.md: every subscribable event, including live audio, and their order and loss
 - docs/developer/plugins/protocol.md: the wire protocol, settings schemas
 - docs/developer/plugins/uploading.md: uploaders (`CallQueue`)
+- docs/developer/updating.md: per SDK release, what a plugin must change (check it before each SDK bump)
 - Closest reference plugin: https://github.com/TrunkRecorder/trunk-plugin-simplestream (live audio streaming)
 - Other references: trunk-plugin-broadcastify (Calls API, not what we are building), trunk-plugin-openmhz,
   trunk-plugin-rdioscanner, trunk-plugin-upload-script (all under github.com/TrunkRecorder)

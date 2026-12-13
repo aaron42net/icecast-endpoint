@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.2]
+
+Built with trunk-recorder-plugin 0.23.0, for Trunk Recorder Pro v0.7.0. It works with Trunk
+Recorder Pro 0.6.0 and later, as 0.6.1 does.
+
+### Changed
+
+- Built on SDK 0.23.0, the SDK Trunk Recorder Pro 0.7.0 ships with. None of the SDK changes
+  since 0.21.0 (call copies, alerts, problems, tone pattern kinds, call fates) touch what this plugin
+  uses, so 0.6.1 keeps working on 0.7.0 too. No settings changed; nothing to do after updating.
+
 ## [0.6.1]
 
 Built with trunk-recorder-plugin 0.21.0, for Trunk Recorder Pro v0.6.0 and later. Trunk Recorder

@@ -1607,8 +1607,15 @@ mod tests {
             }
             let dir = testing::temp_dir("icecast-endpoint");
             let config: Config = serde_json::from_value(json!({ "feeds": [f] })).unwrap();
-            let setup =
-                Setup { config, systems: Vec::new(), host: Default::default(), capture_dir: dir.clone(), data_dir: dir, audio_formats: vec!["wav".into()] };
+            let setup = Setup {
+                config,
+                systems: Vec::new(),
+                host: Default::default(),
+                capture_dir: dir.clone(),
+                data_dir: dir,
+                audio_formats: vec!["wav".into()],
+                sources: Vec::new(),
+            };
             let (host, _) = testing::capture();
             let mut p = IcecastEndpoint::start(host, setup).unwrap();
             p.call_start(call(1, 101));
@@ -1898,7 +1905,15 @@ mod tests {
     fn plugin(server: &fake::Server, extra: Value) -> IcecastEndpoint {
         let dir = testing::temp_dir("icecast-endpoint");
         let config: Config = serde_json::from_value(json!({ "feeds": [feed(server.port, extra)] })).unwrap();
-        let setup = Setup { config, systems: Vec::new(), host: Default::default(), capture_dir: dir.clone(), data_dir: dir, audio_formats: vec!["wav".into()] };
+        let setup = Setup {
+            config,
+            systems: Vec::new(),
+            host: Default::default(),
+            capture_dir: dir.clone(),
+            data_dir: dir,
+            audio_formats: vec!["wav".into()],
+            sources: Vec::new(),
+        };
         IcecastEndpoint::start(testing::capture().0, setup).unwrap()
     }
 

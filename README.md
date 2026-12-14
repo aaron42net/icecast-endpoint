@@ -228,7 +228,7 @@ does for upload plugins, though a feed is one continuous stream:
 | Count | The call |
 |---|---|
 | Sent | Played in full on every feed it's on, while the feed was connected. |
-| Failed | Dropped because more than the Longest delay was waiting, or played while the feed couldn't reach the server. The message says which feed, and why. |
+| Failed | Dropped because more than the Longest delay was waiting, played while the feed couldn't reach the server, dropped in part or whole because the feed fell far behind, or not played before the feed stopped (new feed settings, or the recorder stopping). The message says which feed, and why. |
 | Skipped | On no feed (its system or talkgroup isn't one a feed plays), encrypted, or not heard live, such as a call recorded before the plugin started. |
 
 A call is counted once it has played, which for a call waiting behind others

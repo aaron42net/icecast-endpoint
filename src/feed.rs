@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -64,11 +64,15 @@ const METRICS_EVERY: Duration = Duration::from_secs(10);
 const MAX_PENDING: usize = 1000;
 const RESULT_AFTER: Duration = Duration::from_secs(900);
 
+/// The next feed's key: what the calls waiting on a feed know it by (one started again is another).
+static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+
 pub struct Feed {
     tx: Option<SyncSender<Msg>>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
     name: String,
+    key: u64,
     health: Health,
 }
 
@@ -81,20 +85,36 @@ impl Feed {
         let stop = Arc::new(AtomicBool::new(false));
         let name = s.name.clone();
         health.add(&name);
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let (h, st) = (health.clone(), stop.clone());
         let thread = std::thread::Builder::new()
             .name(format!("feed {}", s.target))
-            .spawn(move || run(s, rx, &h, &st))
+            .spawn(move || run(s, key, rx, &h, &st))
             .map_err(|e| format!("can't start a thread: {e}"))?;
-        Ok(Feed { tx: Some(tx), stop, thread, name, health })
+        Ok(Feed { tx: Some(tx), stop, thread, name, key, health })
     }
 
-    /// Hand the feed a message (dropped, and counted, if it's far behind).
+    /// What the calls routed to this feed know it by (`Health::routed`).
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// Hand the feed a message (dropped, and counted, if it's far behind or has stopped). A call
+    /// whose start or audio is dropped isn't streamed in full: it has failed on this feed. (A
+    /// dropped end only ends it a little later: the feed ends a call that goes quiet.)
     pub fn send(&self, m: Msg) {
-        if let Some(tx) = &self.tx
-            && tx.try_send(m).is_err()
-        {
-            self.health.update(&self.name, |f| f.chunks_dropped += 1);
+        let sent = match &self.tx {
+            Some(tx) => tx.try_send(m),
+            None => Err(TrySendError::Disconnected(m)),
+        };
+        let (m, why) = match sent {
+            Ok(()) => return,
+            Err(TrySendError::Full(m)) => (m, "the feed fell behind"),
+            Err(TrySendError::Disconnected(m)) => (m, "the feed had stopped"),
+        };
+        self.health.update(&self.name, |f| f.chunks_dropped += 1);
+        if let Msg::Start { id, .. } | Msg::Audio { id, .. } = m {
+            self.health.done(id, self.key, Some(format!("{}: not streamed in full, {why}", self.name)));
         }
     }
 
@@ -103,7 +123,8 @@ impl Feed {
         drop(self.tx.take());
     }
 
-    /// Close, and wait (until `deadline`) for the stream to finish.
+    /// Close, and wait (until `deadline`) for the stream to finish. A call still on the feed then
+    /// (it didn't finish in time, or never reached it) has failed on it.
     pub fn finish(mut self, deadline: Instant) {
         self.close();
         while !self.thread.is_finished() && Instant::now() < deadline {
@@ -114,10 +135,11 @@ impl Feed {
         } else {
             self.stop.store(true, Ordering::Relaxed);
         }
+        self.health.give_up(self.key, format!("{}: not streamed, the feed stopped first", self.name));
     }
 }
 
-fn run(s: Settings, rx: Receiver<Msg>, health: &Health, stop: &AtomicBool) {
+fn run(s: Settings, key: u64, rx: Receiver<Msg>, health: &Health, stop: &AtomicBool) {
     let Settings { target, name, max_delay, update_title, idle, volume } = s;
     let (rate, kbps, stereo) = (target.info.rate, target.info.kbps, target.info.stereo);
     let Ok(mut enc) = Mp3::new(rate, kbps, stereo) else { return };
@@ -230,7 +252,7 @@ fn run(s: Settings, rx: Receiver<Msg>, health: &Health, stop: &AtomicBool) {
                 } else {
                     None
                 };
-                health.done(id, failure);
+                health.done(id, key, failure);
             }
         }
         if update_title && conn.is_some() {
@@ -379,8 +401,8 @@ struct FeedState {
 /// written, and what its feeds made of it.
 struct Pending {
     path: Option<String>,
-    /// Feeds still to finish it.
-    feeds: usize,
+    /// The feeds it went to (their keys), and whether each has finished it.
+    feeds: HashMap<u64, bool>,
     failures: Vec<String>,
     since: Instant,
 }
@@ -405,22 +427,50 @@ impl Health {
         self.feeds.lock().unwrap().clear();
     }
 
-    /// A call went to `feeds` feeds: its result waits for each to finish it, and for its files.
-    pub fn routed(&self, id: u32, feeds: usize) {
+    /// A call went to `feeds` (their keys): its result waits for each to finish it, and for its files.
+    /// Routed again (its audio went on after its end, or the feeds started again), it waits for the
+    /// feeds it's on now too, not again for one that has finished it.
+    pub fn routed(&self, id: u32, feeds: impl IntoIterator<Item = u64>) {
         let mut p = self.pending.lock().unwrap();
         if p.len() >= MAX_PENDING {
-            p.retain(|_, c| c.since.elapsed() < RESULT_AFTER);
+            let old: Vec<u32> = p.iter().filter(|(_, c)| c.since.elapsed() >= RESULT_AFTER).map(|(id, _)| *id).collect();
+            for id in old {
+                // Its files are written: it gets its result now, as it won't later.
+                if let Some(path) = p.remove(&id).and_then(|c| c.path) {
+                    self.host.call_result(&path, Outcome::Failed, "not streamed in time", "");
+                }
+            }
         }
-        p.insert(id, Pending { path: None, feeds, failures: Vec::new(), since: Instant::now() });
+        let c = p.entry(id).or_insert_with(|| Pending { path: None, feeds: HashMap::new(), failures: Vec::new(), since: Instant::now() });
+        for key in feeds {
+            c.feeds.entry(key).or_insert(false);
+        }
     }
 
-    /// A feed is done with a call: it was streamed, or `failure` says why not.
-    pub fn done(&self, id: u32, failure: Option<String>) {
+    /// The feed `key` is done with a call: it was streamed, or `failure` says why not. Only the
+    /// first word from a feed on a call counts.
+    pub fn done(&self, id: u32, key: u64, failure: Option<String>) {
         let mut p = self.pending.lock().unwrap();
+        self.finished(&mut p, id, key, failure);
+    }
+
+    /// The feed `key` has stopped: every call still waiting on it failed there, as `why` says.
+    pub fn give_up(&self, key: u64, why: String) {
+        let mut p = self.pending.lock().unwrap();
+        let ids: Vec<u32> = p.iter().filter(|(_, c)| c.feeds.get(&key) == Some(&false)).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.finished(&mut p, id, key, Some(why.clone()));
+        }
+    }
+
+    fn finished(&self, p: &mut HashMap<u32, Pending>, id: u32, key: u64, failure: Option<String>) {
         let Some(c) = p.get_mut(&id) else { return };
-        c.feeds = c.feeds.saturating_sub(1);
+        match c.feeds.get_mut(&key) {
+            Some(done) if !*done => *done = true,
+            _ => return,
+        }
         c.failures.extend(failure);
-        self.settle(&mut p, id);
+        self.settle(p, id);
     }
 
     /// A call's files are written (at `path`): its result, once its feeds are done with it.
@@ -442,7 +492,7 @@ impl Health {
     }
 
     fn settle(&self, p: &mut HashMap<u32, Pending>, id: u32) {
-        if p.get(&id).is_some_and(|c| c.feeds == 0 && c.path.is_some()) {
+        if p.get(&id).is_some_and(|c| c.feeds.values().all(|&done| done) && c.path.is_some()) {
             let c = p.remove(&id).expect("a call");
             let path = c.path.unwrap_or_default();
             if c.failures.is_empty() {
@@ -868,16 +918,20 @@ mod tests {
     fn a_result_once_the_feeds_are_done_and_the_files_written() {
         let (host, captured) = testing::capture();
         let h = Health::new(host);
+        let (a, b) = (1, 2);
         // Files first, then the feeds.
-        h.routed(1, 2);
+        h.routed(1, [a, b]);
         h.concluded(1, "sys/1");
-        h.done(1, None);
+        h.done(1, a, None);
         assert!(captured.output().results().is_empty(), "one feed still playing it");
-        h.done(1, None);
+        // A second word from the same feed doesn't finish it.
+        h.done(1, a, None);
+        assert!(captured.output().results().is_empty(), "one feed still playing it");
+        h.done(1, b, None);
         // Feeds first, then the files; one feed failed.
-        h.routed(2, 2);
-        h.done(2, None);
-        h.done(2, Some("B: dropped".into()));
+        h.routed(2, [a, b]);
+        h.done(2, a, None);
+        h.done(2, b, Some("B: dropped".into()));
         h.concluded(2, "sys/2");
         // Concluded again (another site's copy), and a call never routed.
         h.concluded(2, "sys/2b");
@@ -894,13 +948,99 @@ mod tests {
         );
     }
 
+    /// Routed again (audio after its end, or the feeds started again): it waits for the feeds it's
+    /// on now, not again for one that has finished it (a feed doesn't start a call it has finished).
+    #[test]
+    fn a_call_routed_again_gets_one_result() {
+        let (host, captured) = testing::capture();
+        let h = Health::new(host);
+        let (old, new) = (1, 2);
+        h.routed(1, [old]);
+        h.done(1, old, None);
+        h.routed(1, [old, new]);
+        h.concluded(1, "sys/1");
+        assert!(captured.output().results().is_empty(), "the new feed is still playing it");
+        h.done(1, new, None);
+        h.done(1, old, Some("late".into()));
+        let r: Vec<(String, Outcome)> = captured.output().results().into_iter().map(|(p, o, _, _)| (p, o)).collect();
+        assert_eq!(r, [("sys/1".into(), Outcome::Ok)]);
+        // Again, once its files are written and the feed has finished it: it was the same call.
+        h.routed(2, [old]);
+        h.done(2, old, None);
+        h.routed(2, [old]);
+        h.concluded(2, "sys/2");
+        assert_eq!(captured.output().results().len(), 2, "{:?}", captured.output().results());
+    }
+
+    /// Calls stuck for long, once too many are waiting: one whose files are written gets its result.
+    #[test]
+    fn a_call_forgotten_with_its_files_written_failed() {
+        let (host, captured) = testing::capture();
+        let h = Health::new(host);
+        h.routed(1, [1]);
+        h.concluded(1, "sys/1");
+        h.routed(2, [1]);
+        for id in 3..MAX_PENDING as u32 + 1 {
+            h.routed(id, [1]);
+        }
+        let long_ago = Instant::now().checked_sub(RESULT_AFTER).expect("a clock that old");
+        h.pending.lock().unwrap().values_mut().for_each(|c| c.since = long_ago);
+        h.routed(5000, [1]);
+        let r: Vec<(String, Outcome, String)> = captured.output().results().into_iter().map(|(p, o, m, _)| (p, o, m)).collect();
+        assert_eq!(r, [("sys/1".into(), Outcome::Failed, "not streamed in time".into())]);
+        assert_eq!(h.pending.lock().unwrap().len(), 1);
+    }
+
+    /// A feed whose thread never reads: its queue holds one message.
+    fn stuck(health: &Health) -> (Feed, Receiver<Msg>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let thread = std::thread::spawn(|| ());
+        (Feed { tx: Some(tx), stop: Default::default(), thread, name: "County".into(), key, health: health.clone() }, rx)
+    }
+
+    /// A call a feed can't take (it's far behind, or has stopped) failed there, once; one it took but
+    /// didn't finish before it stopped failed too.
+    #[test]
+    fn a_call_the_feed_cant_take_or_finish_failed() {
+        let (host, captured) = testing::capture();
+        let h = Health::new(host);
+        let (feed, rx) = stuck(&h);
+        for id in 1..=3 {
+            h.routed(id, [feed.key()]);
+        }
+        feed.send(Msg::Start { id: 1, title: String::new(), pan: Pan::Center });
+        // The queue is full.
+        feed.send(Msg::Start { id: 2, title: String::new(), pan: Pan::Center });
+        h.concluded(1, "sys/1");
+        h.concluded(2, "sys/2");
+        // The feed has stopped.
+        drop(rx);
+        for _ in 0..2 {
+            feed.send(Msg::Audio { id: 3, rate: 8000, samples: tone(160) });
+        }
+        h.concluded(3, "sys/3");
+        assert_eq!(captured.output().results().len(), 2, "the feed still has call 1");
+        feed.finish(soon());
+        let r: Vec<(String, Outcome, String)> = captured.output().results().into_iter().map(|(p, o, m, _)| (p, o, m)).collect();
+        assert_eq!(
+            r,
+            [
+                ("sys/2".into(), Outcome::Failed, "County: not streamed in full, the feed fell behind".into()),
+                ("sys/3".into(), Outcome::Failed, "County: not streamed in full, the feed had stopped".into()),
+                ("sys/1".into(), Outcome::Failed, "County: not streamed, the feed stopped first".into()),
+            ]
+        );
+        assert_eq!(h.metrics().extra["chunksDropped"], 3);
+    }
+
     #[test]
     fn a_call_played_while_the_server_is_down_failed() {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (host, captured) = testing::capture();
         let health = Health::new(host);
         let feed = Feed::start(settings(port), health.clone()).unwrap();
-        health.routed(1, 1);
+        health.routed(1, [feed.key()]);
         health.concluded(1, "sys/1");
         feed.send(Msg::Start { id: 1, title: String::new(), pan: Pan::Center });
         feed.send(Msg::Audio { id: 1, rate: 8000, samples: tone(800) });

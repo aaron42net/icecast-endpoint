@@ -892,10 +892,12 @@ impl IcecastEndpoint {
         }
         let routes: Vec<usize> = if skip { Vec::new() } else { (0..self.routes.len()).filter(|&i| self.routes[i].wants(short_name, talkgroups)).collect() };
         if !routes.is_empty() {
-            self.health.routed(id, routes.len());
+            self.health.routed(id, routes.iter().map(|&r| self.routes[r].feed.key()));
         }
         let talkgroup = talkgroups.first().copied().unwrap_or_default();
-        let routed = Routed { short_name: short_name.to_string(), talkgroup, start, feeds: routes.len(), encrypted: skip, at: Instant::now() };
+        // Routed again (the feeds started again in the middle of it): the feeds it was on still count.
+        let feeds = routes.len() + self.routed.get(&id).map_or(0, |d| d.feeds);
+        let routed = Routed { short_name: short_name.to_string(), talkgroup, start, feeds, encrypted: skip, at: Instant::now() };
         self.routed.insert(id, routed);
         for &r in &routes {
             let pan = pan(&self.routes[r].left, &self.routes[r].right, talkgroups);
@@ -2129,11 +2131,56 @@ mod tests {
             std::thread::sleep(Duration::from_secs(30));
             String::new()
         });
+        let c = call(1, 101);
         let mut m = vec![hello(json!([feed(server.port, json!({}))]))];
-        m.extend(whole(call(1, 101)));
+        m.extend(whole(c.clone()));
+        m.push(concluded(&c, 1));
         m.push(HostMessage::Shutdown(trunk_recorder_plugin::protocol::Shutdown { grace_s: 1.0 }));
         let t = std::time::Instant::now();
-        run(m);
+        let out = run(m);
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // The call it didn't get to stream is counted.
+        assert_eq!(results(&out), [("sys1/1".into(), Outcome::Failed)]);
+        assert!(out.results()[0].2.contains("not streamed, the feed stopped first"), "{:?}", out.results());
+    }
+
+    /// New settings in the middle of a call: the feed it was on finishes it, and no feed of the new
+    /// settings plays it. It was streamed, not skipped.
+    #[test]
+    fn a_call_on_feeds_since_replaced_is_counted_as_streamed() {
+        let server = fake::Server::ok();
+        let c = call(1, 101);
+        let feeds = |tgs: &str| json!({ "feeds": [feed(server.port, json!({ "talkgroups": [tgs] }))] });
+        let mut m = vec![hello(feeds("101")["feeds"].clone())];
+        m.push(HostMessage::CallStart(c.clone()));
+        m.extend(audio(1, 101));
+        m.push(HostMessage::Settings(testing::hello(&testing::temp_dir("icecast-endpoint"), feeds("202"))));
+        m.extend(audio(1, 101));
+        m.push(HostMessage::CallEnd(c.clone()));
+        m.push(concluded(&c, 1));
+        assert_eq!(results(&run(m)), [("sys1/1".into(), Outcome::Ok)]);
+    }
+
+    /// A feed far behind (its server never answers) drops what doesn't fit in its queue: the calls
+    /// it dropped, in part or whole, failed.
+    #[test]
+    fn calls_a_feed_too_far_behind_drops_failed() {
+        let server = fake::Server::start(|_| {
+            std::thread::sleep(Duration::from_secs(30));
+            String::new()
+        });
+        let (first, second) = (call(1, 101), call(2, 202));
+        let mut m = vec![hello(json!([feed(server.port, json!({}))]))];
+        m.push(HostMessage::CallStart(first.clone()));
+        // 120 s of it: more than the feed's queue holds.
+        m.extend((0..6000).map(|_| HostMessage::Audio(AudioChunk { short_name: "sys1".into(), ..AudioChunk::new(1, 0, 101, 8000, &[1000; 160]) })));
+        m.push(HostMessage::CallEnd(first.clone()));
+        m.extend(whole(second.clone()));
+        m.push(concluded(&first, 1));
+        m.push(concluded(&second, 2));
+        m.push(HostMessage::Shutdown(trunk_recorder_plugin::protocol::Shutdown { grace_s: 1.0 }));
+        let out = run(m);
+        assert_eq!(results(&out), [("sys1/1".into(), Outcome::Failed), ("sys1/2".into(), Outcome::Failed)]);
+        assert!(out.results().iter().all(|r| r.2.contains("not streamed in full, the feed fell behind")), "{:?}", out.results());
     }
 }
